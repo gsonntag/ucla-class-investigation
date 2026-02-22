@@ -1,0 +1,6 @@
+(executable
+ (name main)
+ (modes js)
+ (libraries bonsai.web core yojson)
+ (preprocessor_deps app_data.json)
+ (preprocess (pps ppx_jane bonsai.ppx_bonsai ppx_blob)))
