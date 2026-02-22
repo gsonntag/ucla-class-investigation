@@ -73,9 +73,9 @@ make serve PORT=9000
 
 Open:
 
-- `http://localhost:8080/frontend/index.html`
+- `http://localhost:8080/`
 
-`index.html` loads the compiled bundle directly from
+Root `index.html` loads the compiled bundle directly from
 `_build/default/frontend/main.bc.js`.
 
 ## Notes on metrics

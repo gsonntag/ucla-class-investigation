@@ -104,6 +104,12 @@ let app_data =
 let format_pct value = Printf.sprintf "%.1f%%" (value *. 100.)
 let format_gpa = function | None -> "n/a" | Some gpa -> Printf.sprintf "%.2f" gpa
 
+let department_of_class_code class_code =
+  match String.rsplit2 class_code ~on:' ' with
+  | Some (department, _catalog) -> department
+  | None -> class_code
+;;
+
 let letter_grade_order =
   [ "A+"; "A"; "A-"; "B+"; "B"; "B-"; "C+"; "C"; "C-"; "D+"; "D"; "D-"; "F" ]
 ;;
@@ -237,12 +243,18 @@ let class_button ~is_active ~label ~on_click =
 ;;
 
 let app =
+  let%sub active_page, set_active_page = Bonsai.state (module String) ~default_model:"lookup" in
   let%sub class_query, set_class_query = Bonsai.state (module String) ~default_model:"" in
+  let%sub selected_department, set_selected_department = Bonsai.state_opt (module String) in
   let%sub selected_class, set_selected_class = Bonsai.state_opt (module String) in
   let%sub selected_professor, set_selected_professor = Bonsai.state_opt (module String) in
   let%sub selected_term, set_selected_term = Bonsai.state_opt (module String) in
-  let%arr class_query
+  let%arr active_page
+  and set_active_page
+  and class_query
   and set_class_query
+  and selected_department
+  and set_selected_department
   and selected_class
   and set_selected_class
   and selected_professor
@@ -250,18 +262,31 @@ let app =
   and selected_term
   and set_selected_term in
   let normalized_query = String.strip class_query |> String.lowercase in
+  let is_searching = not (String.is_empty normalized_query) in
   let classes = app_data.classes in
+  let departments =
+    classes
+    |> List.map ~f:(fun entry -> department_of_class_code entry.Class_entry.class_code)
+    |> List.dedup_and_sort ~compare:String.compare
+  in
+  let classes_in_department =
+    match selected_department with
+    | None -> []
+    | Some department ->
+      List.filter classes ~f:(fun entry ->
+        String.equal (department_of_class_code entry.Class_entry.class_code) department)
+  in
+  let class_pool = if is_searching then classes else classes_in_department in
   let filtered_classes =
-    if String.is_empty normalized_query
-    then List.take classes 30
+    if not is_searching
+    then class_pool
     else
-      classes
+      class_pool
       |> List.filter ~f:(fun entry ->
-        String.is_substring
-          (String.lowercase entry.Class_entry.class_code)
-          ~substring:normalized_query
-        || String.is_substring (String.lowercase entry.title) ~substring:normalized_query)
-      |> fun entries -> List.take entries 30
+           String.is_substring
+             (String.lowercase entry.Class_entry.class_code)
+             ~substring:normalized_query
+           || String.is_substring (String.lowercase entry.title) ~substring:normalized_query)
   in
   let selected_class_entry =
     selected_class
@@ -282,7 +307,8 @@ let app =
   in
   let select_offering offering =
     Vdom.Effect.Many
-      [ set_selected_class (Some offering.Offering.class_code)
+      [ set_selected_department (Some (department_of_class_code offering.Offering.class_code))
+      ; set_selected_class (Some offering.Offering.class_code)
       ; set_selected_professor (Some offering.Offering.instructor_name)
       ; set_selected_term (Some offering.Offering.term_code)
       ]
@@ -298,7 +324,13 @@ let app =
       ()
   in
   let class_buttons =
-    if List.is_empty filtered_classes
+    if (not is_searching) && Option.is_none selected_department
+    then
+      [ Vdom.Node.p
+          ~attrs:[ Vdom.Attr.class_ "empty-state" ]
+          [ Vdom.Node.text "Choose a department first." ]
+      ]
+    else if List.is_empty filtered_classes
     then [ Vdom.Node.p ~attrs:[ Vdom.Attr.class_ "empty-state" ] [ Vdom.Node.text "No classes found." ] ]
     else
       filtered_classes
@@ -317,9 +349,29 @@ let app =
           ~label:(Printf.sprintf "%s - %s" entry.Class_entry.class_code entry.Class_entry.title)
           ~on_click:
             (Vdom.Effect.Many
-               [ set_selected_class (Some entry.Class_entry.class_code)
-               ; set_selected_professor default_professor
-               ; set_selected_term default_term
+               [ set_selected_department
+                   (Some (department_of_class_code entry.Class_entry.class_code))
+               ; set_selected_class (Some entry.Class_entry.class_code)
+                ; set_selected_professor default_professor
+                ; set_selected_term default_term
+                ]))
+  in
+  let department_buttons =
+    if List.is_empty departments
+    then [ Vdom.Node.p ~attrs:[ Vdom.Attr.class_ "empty-state" ] [ Vdom.Node.text "No departments found." ] ]
+    else
+      departments
+      |> List.map ~f:(fun department ->
+        class_button
+          ~is_active:
+            (Option.value_map selected_department ~default:false ~f:(String.equal department))
+          ~label:department
+          ~on_click:
+            (Vdom.Effect.Many
+               [ set_selected_department (Some department)
+               ; set_selected_class None
+               ; set_selected_professor None
+               ; set_selected_term None
                ]))
   in
   let professor_buttons =
@@ -354,8 +406,7 @@ let app =
       |> List.map ~f:(fun offering ->
         class_button
           ~is_active:(Option.value_map selected_term ~default:false ~f:(String.equal offering.term_code))
-          ~label:
-            (Printf.sprintf "%s (%s fail)" offering.term_label (format_pct offering.fail_rate))
+          ~label:offering.term_label
           ~on_click:(set_selected_term (Some offering.term_code)))
   in
   let details_panel =
@@ -418,46 +469,94 @@ let app =
         ; grade_distribution_chart offering
         ]
   in
+  let lookup_panel =
+    let class_step_label = if is_searching then "1) Select class" else "2) Select class" in
+    let professor_step_label = if is_searching then "2) Select professor" else "3) Select professor" in
+    let term_step_label = if is_searching then "3) Select term" else "4) Select term" in
+    let department_block =
+      Vdom.Node.div
+        ~attrs:[ Vdom.Attr.class_ "selector-block" ]
+        [ Vdom.Node.h3 [ Vdom.Node.text "1) Select department" ]
+        ; Vdom.Node.div ~attrs:[ Vdom.Attr.class_ "chip-wrap" ] department_buttons
+        ]
+    in
+    let class_block =
+      Vdom.Node.div
+        ~attrs:[ Vdom.Attr.class_ "selector-block" ]
+        [ Vdom.Node.h3 [ Vdom.Node.text class_step_label ]
+        ; Vdom.Node.div ~attrs:[ Vdom.Attr.class_ "chip-wrap" ] class_buttons
+        ]
+    in
+    let professor_block =
+      Vdom.Node.div
+        ~attrs:[ Vdom.Attr.class_ "selector-block" ]
+        [ Vdom.Node.h3 [ Vdom.Node.text professor_step_label ]
+        ; Vdom.Node.div ~attrs:[ Vdom.Attr.class_ "chip-wrap" ] professor_buttons
+        ]
+    in
+    let term_block =
+      Vdom.Node.div
+        ~attrs:[ Vdom.Attr.class_ "selector-block" ]
+        [ Vdom.Node.h3 [ Vdom.Node.text term_step_label ]
+        ; Vdom.Node.div ~attrs:[ Vdom.Attr.class_ "chip-wrap" ] term_buttons
+        ]
+    in
+    let lookup_children =
+      [ Vdom.Node.h2 [ Vdom.Node.text "Lookup Any Class" ]; query_input ]
+      @ (if is_searching then [] else [ department_block ])
+      @ [ class_block; professor_block; term_block ]
+    in
+    Vdom.Node.section
+      ~attrs:[ Vdom.Attr.class_ "panel lookup-panel" ]
+      lookup_children
+  in
+  let hardest_panel =
+    Vdom.Node.div
+      [ Vdom.Node.section
+          ~attrs:[ Vdom.Attr.class_ "panel special-header" ]
+          [ Vdom.Node.h2 [ Vdom.Node.text "Hardest Classes" ]
+          ; Vdom.Node.p [ Vdom.Node.text "Special page for fail rate, left skew, and lowest GPA rankings." ]
+          ]
+      ; Vdom.Node.section
+          ~attrs:[ Vdom.Attr.class_ "top-grid" ]
+          [ ranking_panel ~title:"Highest Fail Rate" ~on_pick:select_offering app_data.top_fail
+          ; ranking_panel ~title:"Most Left-Skewed" ~on_pick:select_offering app_data.top_left_skew
+          ; ranking_panel ~title:"Lowest Average GPA" ~on_pick:select_offering app_data.top_low_gpa
+          ]
+      ; details_panel
+      ]
+  in
+  let page_tab ~key ~label =
+    Vdom.Node.button
+      ~attrs:
+        [ Vdom.Attr.class_
+            (if String.equal active_page key
+             then "page-tab page-tab-active"
+             else "page-tab")
+        ; Vdom.Attr.on_click (fun _ -> set_active_page key)
+        ]
+      [ Vdom.Node.text label ]
+  in
+  let page_content =
+    if String.equal active_page "hardest"
+    then hardest_panel
+    else Vdom.Node.div [ lookup_panel; details_panel ]
+  in
   Vdom.Node.main
     ~attrs:[ Vdom.Attr.class_ "app-shell" ]
     [ Vdom.Node.section
         ~attrs:[ Vdom.Attr.class_ "hero" ]
         [ Vdom.Node.h1 [ Vdom.Node.text "UCLA Class Outcomes Explorer" ]
         ; Vdom.Node.p
-            [ Vdom.Node.text
-                "Normalized grade files from all provided CSV exports, with fail-rate and left-skew analytics."
-            ]
-        ; Vdom.Node.p
             ~attrs:[ Vdom.Attr.class_ "hero-meta" ]
             [ Vdom.Node.textf "%d classes indexed" (List.length app_data.classes) ]
         ]
-    ; Vdom.Node.section
-        ~attrs:[ Vdom.Attr.class_ "top-grid" ]
-        [ ranking_panel ~title:"Highest Fail Rate" ~on_pick:select_offering app_data.top_fail
-        ; ranking_panel ~title:"Most Left-Skewed" ~on_pick:select_offering app_data.top_left_skew
-        ; ranking_panel ~title:"Lowest Average GPA" ~on_pick:select_offering app_data.top_low_gpa
+    ; Vdom.Node.div
+        ~attrs:[ Vdom.Attr.class_ "page-tabs" ]
+        [ page_tab ~key:"lookup" ~label:"Lookup Any Class"
+        ; page_tab ~key:"hardest" ~label:"Hardest Classes"
         ]
-    ; Vdom.Node.section
-        ~attrs:[ Vdom.Attr.class_ "panel lookup-panel" ]
-        [ Vdom.Node.h2 [ Vdom.Node.text "Lookup Any Class" ]
-        ; query_input
-        ; Vdom.Node.div
-            ~attrs:[ Vdom.Attr.class_ "selector-block" ]
-            [ Vdom.Node.h3 [ Vdom.Node.text "1) Select class" ]
-            ; Vdom.Node.div ~attrs:[ Vdom.Attr.class_ "chip-wrap" ] class_buttons
-            ]
-        ; Vdom.Node.div
-            ~attrs:[ Vdom.Attr.class_ "selector-block" ]
-            [ Vdom.Node.h3 [ Vdom.Node.text "2) Select professor" ]
-            ; Vdom.Node.div ~attrs:[ Vdom.Attr.class_ "chip-wrap" ] professor_buttons
-            ]
-        ; Vdom.Node.div
-            ~attrs:[ Vdom.Attr.class_ "selector-block" ]
-            [ Vdom.Node.h3 [ Vdom.Node.text "3) Select term" ]
-            ; Vdom.Node.div ~attrs:[ Vdom.Attr.class_ "chip-wrap" ] term_buttons
-            ]
-        ]
-    ; details_panel
+    ; page_content
     ]
 ;;
 
